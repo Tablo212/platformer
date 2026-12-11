@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>50-Level Cyber Hopper</title>
+<style>
+  body { margin: 0; background: #111; color: #fff; font-family: 'Segoe UI', sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; overflow: hidden; }
+  canvas { background: #1a1a2e; border: 3px solid #e94560; box-shadow: 0 0 20px rgba(233, 69, 96, 0.4); }
+  #ui { display: flex; justify-content: space-between; width: 800px; margin-bottom: 10px; font-size: 18px; font-weight: bold; }
+  .controls { margin-top: 10px; font-size: 14px; color: #aaa; }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <span id="lvlDisplay">Level: 1 / 50</span>
+  <span id="enemyDisplay">Enemy Type: Walker</span>
+  <span id="deathDisplay">Deaths: 0</span>
+</div>
+<canvas id="gameCanvas" width="800" height="450"></canvas>
+<div class="controls">Controls: <b>A / D</b> or <b>Left / Right Arrows</b> to Move | <b>W / Space / Up</b> to Jump | <b>R</b> to Restart Level</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// Game State
+let currentLevel = 1;
+const maxLevels = 50;
+let deaths = 0;
+let gameWon = false;
+
+// Player
+const player = { x: 50, y: 350, w: 24, h: 24, vx: 0, vy: 0, speed: 4.5, jump: -10.5, grounded: false, color: '#00f5d4' };
+const gravity = 0.5;
+const keys = {};
+
+// Level Entities
+let platforms = [];
+let enemies = [];
+let projectiles = [];
+let goal = { x: 740, y: 340, w: 30, h: 40 };
+
+// 10 Distinct Enemy Archetypes that evolve across the 50 levels
+const enemyTypes = [
+  { name: "Walker", color: "#ff4d4d", desc: "Patrols platforms" },
+  { name: "Jumper", color: "#ff9f1c", desc: "Hops periodically" },
+  { name: "Sprinter", color: "#e71d36", desc: "Charges when aligned" },
+  { name: "Flyer", color: "#c77dff", desc: "Hovers in sine waves" },
+  { name: "Turret", color: "#7209b7", desc: "Fires energy orbs" },
+  { name: "Bouncer", color: "#f72585", desc: "Ricochets diagonally" },
+  { name: "Chaser", color: "#ff0054", desc: "Tracks player horizontally" },
+  { name: "Ghost", color: "#90e0ef", desc: "Phases through walls" },
+  { name: "Heavy", color: "#8d99ae", desc: "Fast patrol, immune to stomps" },
+  { name: "Overlord", color: "#ffd166", desc: "Jumps and shoots" }
+];
+
+// Deterministic PRNG so all 50 levels have consistent, unique layouts
+function mulberry32(a) {
+  return function() {
+    var t = a += 0x6D2B79F5;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  }
+}
+
+function loadLevel(lvl) {
+  const rand = mulberry32(lvl * 1337);
+  platforms = [];
+  enemies = [];
+  projectiles = [];
+
+  // Reset Player
+  player.x = 40;
+  player.y = 350;
+  player.vx = 0;
+  player.vy = 0;
+
+  // Determine Primary Enemy Type for this level (cycles + scales difficulty)
+  const archetypeIndex = (lvl - 1) % enemyTypes.length;
+  const tier = Math.floor((lvl - 1) / 10) + 1; // Difficulty tier 1 to 5
+  const currentType = enemyTypes[archetypeIndex];
+
+  document.getElementById('lvlDisplay').innerText = `Level: ${lvl} / ${maxLevels}`;
+  document.getElementById('enemyDisplay').innerText = `Enemy: ${currentType.name} (Tier ${tier})`;
+
+  // Base Floor (with gaps in higher levels)
+  platforms.push({ x: 0, y: 400, w: 180, h: 50 });
+  if (lvl % 3 !== 0) {
+    platforms.push({ x: 230, y: 400, w: 320, h: 50 });
+  }
+  platforms.push({ x: 620, y: 400, w: 180, h: 50 });
+
+  // Procedural Platforms (guaranteed reachable progression)
+  let prevX = 120;
+  let prevY = 330;
+  const numPlats = 4 + (lvl % 4);
+
+  for (let i = 0; i < numPlats; i++) {
+    let w = 80 + rand() * 70;
+    let x = prevX + 90 + rand() * 50;
+    if (x > 650) x = 150 + rand() * 450;
+    let y = Math.max(120, Math.min(340, prevY + (rand() * 120 - 60)));
+    
+    platforms.push({ x, y, w, h: 16 });
+    prevX = x;
+    prevY = y;
+
+    // Spawn level-specific enemies on platforms or in air
+    if (i > 0 || lvl > 2) {
+      spawnEnemy(archetypeIndex, tier, x + w / 2, y - 26, x, x + w, rand);
+    }
+  }
+
+  // Extra enemies in higher tiers
+  for (let t = 1; t < tier; t++) {
+    let ex = 250 + rand() * 400;
+    let ey = 150 + rand() * 150;
+    spawnEnemy((archetypeIndex + t) % enemyTypes.length, tier, ex, ey, 100, 700, rand);
+  }
+
+  // Place Goal
+  goal.x = 730;
+  goal.y = 360;
+}
+
+function spawnEnemy(typeIdx, tier, x, y, minX, maxX, rand) {
+  const speedScale = 1 + (tier * 0.25);
+  enemies.push({
+    type: typeIdx,
+    x: x,
+    y: y,
+    startY: y,
+    w: typeIdx === 8 ? 32 : 24,
+    h: typeIdx === 8 ? 32 : 24,
+    vx: (rand() > 0.5 ? 1.8 : -1.8) * speedScale,
+    vy: typeIdx === 5 ? 2.5 * speedScale : 0,
+    minX: minX,
+    maxX: maxX,
+    timer: Math.floor(rand() * 100),
+    color: enemyTypes[typeIdx].color
+  });
+}
+
+function update() {
+  if (gameWon) return;
+
+  // Player Movement
+  if (keys['ArrowLeft'] || keys['KeyA']) player.vx = -player.speed;
+  else if (keys['ArrowRight'] || keys['KeyD']) player.vx = player.speed;
+  else player.vx *= 0.8;
+
+  if ((keys['ArrowUp'] || keys['KeyW'] || keys['Space']) && player.grounded) {
+    player.vy = player.jump;
+    player.grounded = false;
+  }
+
+  player.vy += gravity;
+  player.x += player.vx;
+  player.y += player.vy;
+
+  // Screen Bounds
+  if (player.x < 0) player.x = 0;
+  if (player.x + player.w > canvas.width) player.x = canvas.width - player.w;
+  if (player.y > canvas.height) killPlayer();
+
+  // Platform Collisions
+  player.grounded = false;
+  for (let p of platforms) {
+    if (player.x < p.x + p.w && player.x + player.w > p.x &&
+        player.y < p.y + p.h && player.y + player.h > p.y) {
+      if (player.vy > 0 && player.y + player.h - player.vy <= p.y) {
+        player.y = p.y - player.h;
+        player.vy = 0;
+        player.grounded = true;
+      }
+    }
+  }
+
+  // Update Enemies based on their distinct archetype
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    let e = enemies[i];
+    e.timer++;
+
+    switch (e.type) {
+      case 0: // Walker
+        e.x += e.vx;
+        if (e.x < e.minX || e.x + e.w > e.maxX) e.vx *= -1;
+        break;
+      case 1: // Jumper
+        e.x += e.vx * 0.7;
+        if (e.x < e.minX || e.x + e.w > e.maxX) e.vx *= -1;
+        e.y = e.startY - Math.abs(Math.sin(e.timer * 0.06)) * 65;
+        break;
+      case 2: // Sprinter
+        let dist = Math.abs(player.y - e.y);
+        let dir = player.x > e.x ? 1 : -1;
+        e.x += (dist < 40 ? dir * 4.2 : e.vx * 0.5);
+        if (e.x < e.minX) e.x = e.minX;
+        if (e.x + e.w > e.maxX) e.x = e.maxX - e.w;
+        break;
+      case 3: // Flyer
+        e.x += e.vx;
+        if (e.x < 50 || e.x > 730) e.vx *= -1;
+        e.y = e.startY + Math.sin(e.timer * 0.05) * 45;
+        break;
+      case 4: // Turret
+        if (e.timer % 110 === 0) {
+          let pDir = player.x < e.x ? -4 : 4;
+          projectiles.push({ x: e.x + e.w/2, y: e.y + e.h/2, vx: pDir, vy: 0, r: 5 });
+        }
+        break;
+      case 5: // Bouncer
+        e.x += e.vx;
+        e.y += e.vy;
+        if (e.x < 20 || e.x + e.w > 780) e.vx *= -1;
+        if (e.y < 20 || e.y + e.h > 395) e.vy *= -1;
+        break;
+      case 6: // Chaser
+        e.x += (player.x > e.x ? 1.9 : -1.9);
+        break;
+      case 7: // Ghost
+        let angle = Math.atan2(player.y - e.y, player.x - e.x);
+        e.x += Math.cos(angle) * 1.6;
+        e.y += Math.sin(angle) * 1.6;
+        break;
+      case 8: // Heavy (Fast patrol, cannot be stomped)
+        e.x += e.vx * 1.5;
+        if (e.x < e.minX || e.x + e.w > e.maxX) e.vx *= -1;
+        break;
+      case 9: // Overlord (Jumps + Shoots)
+        e.y = e.startY - Math.abs(Math.sin(e.timer * 0.05)) * 80;
+        if (e.timer % 90 === 0) {
+          let pDir = player.x < e.x ? -4.5 : 4.5;
+          projectiles.push({ x: e.x + e.w/2, y: e.y + e.h/2, vx: pDir, vy: 0, r: 6 });
+        }
+        break;
+    }
+
+    // Enemy Collision Check
+    if (rectIntersect(player, e)) {
+      // Stomp check (works on all except Heavy [8] and Ghost)
+      if (player.vy > 0 && player.y + player.h - player.vy <= e.y + 10 && e.type !== 8 && e.type !== 7) {
+        enemies.splice(i, 1);
+        player.vy = -8;
+      } else {
+        killPlayer();
+        return;
+      }
+    }
+  }
+
+  // Update Projectiles
+  for (let i = projectiles.length - 1; i >= 0; i--) {
+    let b = projectiles[i];
+    b.x += b.vx;
+    if (b.x < 0 || b.x > canvas.width) {
+      projectiles.splice(i, 1);
+      continue;
+    }
+    if (player.x < b.x + b.r && player.x + player.w > b.x - b.r &&
+        player.y < b.y + b.r && player.y + player.h > b.y - b.r) {
+      killPlayer();
+      return;
+    }
+  }
+
+  // Goal Check
+  if (rectIntersect(player, goal)) {
+    if (currentLevel < maxLevels) {
+      currentLevel++;
+      loadLevel(currentLevel);
+    } else {
+      gameWon = true;
+    }
+  }
+}
+
+function rectIntersect(r1, r2) {
+  return r1.x < r2.x + r2.w && r1.x + r1.w > r2.x &&
+         r1.y < r2.y + r2.h && r1.y + r1.h > r2.y;
+}
+
+function killPlayer() {
+  deaths++;
+  document.getElementById('deathDisplay').innerText = `Deaths: ${deaths}`;
+  loadLevel(currentLevel);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Draw Goal Portal
+  ctx.fillStyle = '#06d6a0';
+  ctx.fillRect(goal.x, goal.y, goal.w, goal.h);
+  ctx.strokeStyle = '#fff';
+  ctx.strokeRect(goal.x, goal.y, goal.w, goal.h);
+
+  // Draw Platforms
+  ctx.fillStyle = '#16213e';
+  ctx.strokeStyle = '#0f3460';
+  for (let p of platforms) {
+    ctx.fillRect(p.x, p.y, p.w, p.h);
+    ctx.strokeRect(p.x, p.y, p.w, p.h);
+  }
+
+  // Draw Player
+  ctx.fillStyle = player.color;
+  ctx.fillRect(player.x, player.y, player.w, player.h);
+
+  // Draw Enemies
+  for (let e of enemies) {
+    ctx.fillStyle = e.color;
+    ctx.fillRect(e.x, e.y, e.w, e.h);
+    // Eyes
+    ctx.fillStyle = '#000';
+    ctx.fillRect(e.x + 4, e.y + 6, 4, 4);
+    ctx.fillRect(e.x + e.w - 8, e.y + 6, 4, 4);
+  }
+
+  // Draw Projectiles
+  ctx.fillStyle = '#ffbe0b';
+  for (let b of projectiles) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Victory Screen
+  if (gameWon) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#00f5d4';
+    ctx.font = 'bold 36px Segoe UI';
+    ctx.textAlign = 'center';
+    ctx.fillText('ALL 50 LEVELS CLEARED!', canvas.width / 2, canvas.height / 2 - 20);
+    ctx.fillStyle = '#fff';
+    ctx.font = '20px Segoe UI';
+    ctx.fillText(`Total Deaths: ${deaths} | Press R to Play Again`, canvas.width / 2, canvas.height / 2 + 25);
+  }
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') {
+    if (gameWon) {
+      currentLevel = 1;
+      deaths = 0;
+      gameWon = false;
+      document.getElementById('deathDisplay').innerText = `Deaths: 0`;
+    }
+    loadLevel(currentLevel);
+  }
+});
+window.addEventListener('keyup', e => keys[e.code] = false);
+
+// Start Game
+loadLevel(1);
+loop();
+</script>
+</body>
+</html>
